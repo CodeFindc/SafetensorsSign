@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
+
 use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::cli::CheckArgs;
 use crate::error::{AppError, AppResult};
-use crate::fs_util::atomic_write_json;
+use crate::fs_util::{atomic_write_json, checked_max_header_bytes};
 use crate::paths::{collect_files, sidecar_exclude_set, PathMatcher};
 use crate::safetensors::{
     inspect_safetensors_file, is_index_file, is_safetensors_file, validate_index_file,
@@ -34,6 +35,8 @@ struct ShardCheckEntry {
 }
 
 pub fn run(args: CheckArgs, quiet: bool) -> AppResult<()> {
+    let max_header = checked_max_header_bytes(args.io.max_header_mb)?;
+
     let matcher = PathMatcher::new(
         !args.filter.no_default_excludes,
         &args.filter.include,
@@ -57,7 +60,6 @@ pub fn run(args: CheckArgs, quiet: bool) -> AppResult<()> {
         );
     }
 
-    let max_header = args.io.max_header_mb.saturating_mul(1024 * 1024);
     let jobs = args.io.jobs.unwrap_or_else(crate::progress::default_jobs).max(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs)
@@ -122,7 +124,7 @@ pub fn run(args: CheckArgs, quiet: bool) -> AppResult<()> {
                     for s in &summary.bad_shards {
                         bad_paths.insert(s.clone());
                     }
-                    if summary.bad_shards.is_empty() {
+                    if summary.bad_shards.is_empty() || !summary.index_errors.is_empty() {
                         bad_paths.insert(summary.path.clone());
                     }
                     eprintln!("[索引异常] {}: {}", summary.path, summary.errors.join("; "));

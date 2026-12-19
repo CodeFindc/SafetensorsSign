@@ -11,8 +11,6 @@ use sha2::{Digest, Sha256};
 use crate::error::AppResult;
 use crate::fs_util::atomic_write_bytes;
 
-pub const DEFAULT_IO_BUFFER_MB: usize = 8;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum HashAlgo {
@@ -84,6 +82,13 @@ pub fn hash_bytes(algo: HashAlgo, data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+pub fn is_valid_hex_digest(s: &str, algo: HashAlgo) -> bool {
+    let expected_len = match algo {
+        HashAlgo::Sha256 | HashAlgo::Blake3 => 64,
+    };
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn hash_file(
     path: &Path,
     algo: HashAlgo,
@@ -102,7 +107,7 @@ pub fn hash_file(
             break;
         }
         hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total.saturating_add(n as u64);
         on_bytes(n as u64);
     }
 
@@ -128,7 +133,7 @@ pub fn copy_and_hash<R: Read, W: Write>(
         }
         dst.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total.saturating_add(n as u64);
         on_bytes(n as u64);
     }
 
@@ -171,7 +176,10 @@ mod tests {
             sha256_bytes(b"hello world"),
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
         );
-        assert_eq!(hash_bytes(HashAlgo::Sha256, b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            hash_bytes(HashAlgo::Sha256, b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     #[test]
@@ -180,6 +188,19 @@ mod tests {
             hash_bytes(HashAlgo::Blake3, b""),
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
+    }
+
+    #[test]
+    fn hex_digest_validation() {
+        assert!(is_valid_hex_digest(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            HashAlgo::Sha256
+        ));
+        assert!(!is_valid_hex_digest("abcd", HashAlgo::Sha256));
+        assert!(!is_valid_hex_digest(
+            "z3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            HashAlgo::Blake3
+        ));
     }
 
     #[test]

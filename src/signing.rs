@@ -1,13 +1,15 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
-use crate::fs_util::atomic_write_bytes;
+use crate::fs_util::{atomic_write_bytes, create_new_temp_file, sync_parent_dir};
 use crate::hashing::{constant_time_eq_hex, sha256_bytes};
+use crate::paths::paths_equal;
 
 const SECRET_PREFIX: &str = "stsign-ed25519-secret-v1:";
 const PUBLIC_PREFIX: &str = "stsign-ed25519-public-v1:";
@@ -52,6 +54,9 @@ pub fn public_key_fingerprint(pk_bytes: &[u8; 32]) -> String {
 }
 
 pub fn keygen(priv_path: &Path, pub_path: &Path, force: bool) -> AppResult<String> {
+    if paths_equal(priv_path, pub_path) {
+        return Err(AppError::cli("私钥路径与公钥路径不能相同"));
+    }
     if !force {
         if priv_path.exists() {
             return Err(AppError::cli(format!(
@@ -67,14 +72,15 @@ pub fn keygen(priv_path: &Path, pub_path: &Path, force: bool) -> AppResult<Strin
         }
     }
 
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed)
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut())
         .map_err(|e| AppError::io_msg(format!("生成随机密钥种子失败: {e}")))?;
     let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     let fingerprint = public_key_fingerprint(&verifying_key.to_bytes());
 
-    let priv_content = format!("{SECRET_PREFIX}{}\n", hex::encode(seed));
+    let priv_hex = Zeroizing::new(hex::encode(*seed));
+    let priv_content = Zeroizing::new(format!("{SECRET_PREFIX}{}\n", priv_hex.as_str()));
     let pub_content = format!(
         "{PUBLIC_PREFIX}{}\n",
         hex::encode(verifying_key.to_bytes())
@@ -94,14 +100,7 @@ pub fn keygen(priv_path: &Path, pub_path: &Path, force: bool) -> AppResult<Strin
 }
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    let tmp = crate::fs_util::temp_path_for(path);
-    let mut f = File::create(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        f.set_permissions(perms)?;
-    }
+    let (tmp, mut f) = create_new_temp_file(path, true)?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -115,26 +114,31 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         AppError::Io(e)
-    })
+    })?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
 fn load_signing_key(priv_path: &Path) -> AppResult<SigningKey> {
-    let text = fs::read_to_string(priv_path).map_err(|e| {
+    let text = Zeroizing::new(fs::read_to_string(priv_path).map_err(|e| {
         AppError::io_msg(format!("读取私钥文件 {} 失败: {e}", priv_path.display()))
-    })?;
+    })?);
     let line = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('#'))
         .ok_or_else(|| AppError::trust("私钥文件为空"))?;
-    let hex_part = line.strip_prefix(SECRET_PREFIX).ok_or_else(|| {
-        AppError::trust("私钥格式无效（可能误传入了公钥文件或其他格式）")
-    })?;
-    let raw = hex::decode(hex_part)
-        .map_err(|e| AppError::trust(format!("私钥 hex 解码失败: {e}")))?;
-    let bytes: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| AppError::trust("私钥长度必须为 32 字节"))?;
+    let hex_part = line
+        .strip_prefix(SECRET_PREFIX)
+        .ok_or_else(|| AppError::trust("私钥格式无效（可能误传入了公钥文件或其他格式）"))?;
+    let raw = Zeroizing::new(
+        hex::decode(hex_part).map_err(|e| AppError::trust(format!("私钥 hex 解码失败: {e}")))?,
+    );
+    let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+        raw.as_slice()
+            .try_into()
+            .map_err(|_| AppError::trust("私钥长度必须为 32 字节"))?,
+    );
     Ok(SigningKey::from_bytes(&bytes))
 }
 
@@ -147,9 +151,9 @@ fn load_verifying_key(pub_path: &Path) -> AppResult<VerifyingKey> {
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('#'))
         .ok_or_else(|| AppError::trust("公钥文件为空"))?;
-    let hex_part = line.strip_prefix(PUBLIC_PREFIX).ok_or_else(|| {
-        AppError::trust("公钥格式无效（请确认传入的是 .pub 公钥而非私钥）")
-    })?;
+    let hex_part = line
+        .strip_prefix(PUBLIC_PREFIX)
+        .ok_or_else(|| AppError::trust("公钥格式无效（请确认传入的是 .pub 公钥而非私钥）"))?;
     let raw = hex::decode(hex_part)
         .map_err(|e| AppError::trust(format!("公钥 hex 解码失败: {e}")))?;
     let bytes: [u8; 32] = raw
@@ -190,7 +194,8 @@ pub fn verify_self_checksum(
     let content = fs::read_to_string(&sidecar).map_err(|e| {
         AppError::trust(format!("读取自校验文件 {} 失败: {e}", sidecar.display()))
     })?;
-    let line = content
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let line = stripped
         .lines()
         .map(str::trim_end)
         .find(|l| !l.trim().is_empty())
@@ -337,6 +342,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let priv_key = dir.path().join("id.key");
         let pub_key = dir.path().join("id.pub");
+        // Reject identical private/public path
+        assert!(keygen(&priv_key, &priv_key, false).is_err());
+
         let fp = keygen(&priv_key, &pub_key, false).unwrap();
         assert_eq!(fp.len(), 16);
 
@@ -354,6 +362,15 @@ mod tests {
         assert_eq!(
             verify_file_signature(&manifest, payload, Some(&pub_key), None, true).unwrap(),
             SignatureStatus::Verified
+        );
+
+        // Self-checksum handles UTF-8 BOM
+        let sha_path = checksum_sidecar_path(&manifest);
+        let with_bom = format!("\u{feff}{}", fs::read_to_string(&sha_path).unwrap());
+        fs::write(&sha_path, with_bom).unwrap();
+        assert_eq!(
+            verify_self_checksum(&manifest, payload, true).unwrap(),
+            SelfChecksumStatus::Verified
         );
 
         let mut tampered = payload.to_vec();

@@ -1,10 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
 use crate::cli::SignArgs;
 use crate::error::{AppError, AppResult};
-use crate::fs_util::{atomic_write_json, human_bytes, now_rfc3339_utc};
+use crate::fs_util::{
+    atomic_write_json, checked_buffer_bytes, checked_max_header_bytes, human_bytes, now_rfc3339_utc,
+};
 use crate::hashing::{hash_file, write_sha256sums, HashAlgo};
 use crate::manifest::{compute_manifest_id, load_manifest, Manifest, ManifestFile, SCHEMA_VERSION};
 use crate::paths::{collect_files, sidecar_exclude_set, PathMatcher};
@@ -17,12 +20,14 @@ use crate::signing::{
     checksum_sidecar_path, sign_file_bytes, signature_sidecar_path, write_self_checksum,
 };
 
+const REUSE_MTIME_SAFETY_MARGIN_NS: u64 = 5 * 1_000_000_000;
+
 pub fn run(args: SignArgs, quiet: bool) -> AppResult<()> {
     if args.sha256sums.is_some() && args.algo != HashAlgo::Sha256 {
-        return Err(AppError::cli(
-            "--sha256sums 仅支持 --algo sha256 模式",
-        ));
+        return Err(AppError::cli("--sha256sums 仅支持 --algo sha256 模式"));
     }
+    let buf_size = checked_buffer_bytes(args.io.buffer_mb)?;
+    let max_header = checked_max_header_bytes(args.io.max_header_mb)?;
 
     let out_path = args
         .out
@@ -36,6 +41,11 @@ pub fn run(args: SignArgs, quiet: bool) -> AppResult<()> {
     ];
     if let Some(sums) = &args.sha256sums {
         sidecars.push(sums.clone());
+    }
+    if let Some(old_path) = &args.reuse_unchanged {
+        sidecars.push(old_path.clone());
+        sidecars.push(checksum_sidecar_path(old_path));
+        sidecars.push(signature_sidecar_path(old_path));
     }
     let exclude_set = sidecar_exclude_set(&sidecars);
 
@@ -53,7 +63,6 @@ pub fn run(args: SignArgs, quiet: bool) -> AppResult<()> {
         );
     }
 
-    // Optional reuse cache from an older manifest
     let reuse_map: HashMap<String, ManifestFile> = match &args.reuse_unchanged {
         Some(old_path) => {
             let (old_manifest, _) = load_manifest(old_path, None, false, false)?;
@@ -76,10 +85,17 @@ pub fn run(args: SignArgs, quiet: bool) -> AppResult<()> {
         None => HashMap::new(),
     };
 
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok());
+
     let jobs = args.io.jobs.unwrap_or_else(default_jobs).max(1);
-    let buf_size = args.io.buffer_mb.max(1) * 1024 * 1024;
-    let max_header = args.io.max_header_mb.saturating_mul(1024 * 1024);
-    let total_bytes: u64 = scan.files.iter().map(|f| f.size).sum();
+    let total_bytes: u64 = scan
+        .files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+        .ok_or_else(|| AppError::io_msg("源目录文件总字节数溢出"))?;
 
     let progress = TransferProgress::new(total_bytes, scan.files.len(), "Signing", quiet);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -103,20 +119,33 @@ pub fn run(args: SignArgs, quiet: bool) -> AppResult<()> {
                         None
                     };
 
-                    // Check if we can safely reuse prior hash
+                    // Reuse only for safetensors shards with matching size, nanosecond mtime
+                    // (not within the recent timestamp-granularity window), and matching header_sha256.
                     let mut reused = false;
                     let hash = if let Some(prev) = reuse_map.get(&f.rel_path) {
-                        let mtime_match =
-                            prev.mtime_unix.is_some() && prev.mtime_unix == f.mtime_unix;
-                        let header_match = match (&inspection, &prev.safetensors) {
-                            (Some(cur), Some(old_st)) => {
-                                !cur.info.header_sha256.is_empty()
-                                    && cur.info.header_sha256 == old_st.header_sha256
+                        let is_st = inspection.is_some();
+                        let mtime_ns_match = prev.mtime_unix_ns.is_some()
+                            && prev.mtime_unix_ns == f.mtime_unix_ns;
+                        let not_recent = match (now_ns, f.mtime_unix_ns) {
+                            (Some(now), Some(mt)) => {
+                                now.saturating_sub(mt) >= REUSE_MTIME_SAFETY_MARGIN_NS
                             }
-                            (None, None) => true,
                             _ => false,
                         };
-                        if prev.size == f.size && mtime_match && header_match {
+                        let header_match = match (&inspection, &prev.safetensors) {
+                            (Some(cur), Some(old_st)) => {
+                                cur.info.valid
+                                    && !cur.info.header_sha256.is_empty()
+                                    && cur.info.header_sha256 == old_st.header_sha256
+                            }
+                            _ => false,
+                        };
+                        if is_st
+                            && prev.size == f.size
+                            && mtime_ns_match
+                            && not_recent
+                            && header_match
+                        {
                             reused = true;
                             progress.inc(f.size);
                             prev.hash.clone()
@@ -148,6 +177,7 @@ pub fn run(args: SignArgs, quiet: bool) -> AppResult<()> {
                         size: f.size,
                         hash,
                         mtime_unix: f.mtime_unix,
+                        mtime_unix_ns: f.mtime_unix_ns,
                         safetensors: inspection.as_ref().map(|i| i.info.clone()),
                     };
                     Ok((entry, inspection, reused))

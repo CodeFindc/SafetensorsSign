@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::hashing::{HashAlgo, DEFAULT_IO_BUFFER_MB};
+use crate::fs_util::DEFAULT_IO_BUFFER_MB;
+use crate::hashing::HashAlgo;
 use crate::manifest::FileStatus;
 
 pub const DEFAULT_MAX_HEADER_MB: u64 = 256;
@@ -14,7 +15,7 @@ pub const DEFAULT_MAX_HEADER_MB: u64 = 256;
     about = "离线大模型权重完整性校验、清单签名、补丁筛选提取与增量原子导入工具"
 )]
 pub struct Cli {
-    /// 静默模式（关闭交互进度条与冗余提示）
+    /// 静默模式（关闭交互进度条与冗余提示/警告）
     #[arg(long, global = true)]
     pub quiet: bool,
 
@@ -59,15 +60,15 @@ pub struct FilterArgs {
 
 #[derive(Debug, Args)]
 pub struct IoArgs {
-    /// 并行工作线程数（机械盘建议 1-2，NVMe 可设 4-8）
+    /// 并行工作线程数（用于哈希/检查/预检；extract 与 import 拷贝默认顺序执行以避免机械盘抖动）
     #[arg(short = 'j', long)]
     pub jobs: Option<usize>,
 
-    /// 流式读写缓冲区大小（MiB）
+    /// 流式读写缓冲区大小（MiB，范围 1..=1024）
     #[arg(long, default_value_t = DEFAULT_IO_BUFFER_MB)]
     pub buffer_mb: usize,
 
-    /// Safetensors 文件头允许的最大字节数（MiB，防止损坏长度导致内存溢出）
+    /// Safetensors 文件头允许的最大字节数（MiB，范围 1..=4096）
     #[arg(long, default_value_t = DEFAULT_MAX_HEADER_MB)]
     pub max_header_mb: u64,
 
@@ -136,7 +137,7 @@ pub struct SignArgs {
     #[arg(long)]
     pub sign_key: Option<PathBuf>,
 
-    /// 复用旧清单中 path+size+mtime+header_sha256 均未变化的文件哈希（适合断点续扫）
+    /// 复用旧清单中纳秒级 mtime、大小与 header_sha256 均未变的 safetensors 分片哈希
     #[arg(long)]
     pub reuse_unchanged: Option<PathBuf>,
 
@@ -299,7 +300,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub patch_manifest: Option<PathBuf>,
 
-    /// 主清单文件路径（用于校对 base_manifest_id 防止跨版本混用，或配合 --verify-after 全量复验）
+    /// 主清单文件路径（用于校对 base_manifest_id 与逐文件哈希，或配合 --verify-after 全量复验）
     #[arg(short, long)]
     pub manifest: Option<PathBuf>,
 

@@ -23,9 +23,6 @@ pub enum AppError {
 
     #[error(transparent)]
     Io(#[from] io::Error),
-
-    #[error(transparent)]
-    Other(#[from] anyhow::Error),
 }
 
 impl AppError {
@@ -34,8 +31,12 @@ impl AppError {
             AppError::Cli(_) => EXIT_CLI,
             AppError::Mismatch(_) => EXIT_MISMATCH,
             AppError::Trust(_) => EXIT_TRUST,
-            AppError::IoMessage(_) | AppError::Io(_) | AppError::Other(_) => EXIT_IO,
+            AppError::IoMessage(_) | AppError::Io(_) => EXIT_IO,
         }
+    }
+
+    pub fn is_mismatch(&self) -> bool {
+        matches!(self, AppError::Mismatch(_))
     }
 
     pub fn cli(msg: impl Into<String>) -> Self {

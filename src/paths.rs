@@ -10,7 +10,9 @@ use crate::error::{AppError, AppResult};
 
 pub const DEFAULT_EXCLUDES: &[&str] = &[
     ".git/**",
+    "**/.git/**",
     ".cache/**",
+    "**/.cache/**",
     "*.tmp",
     "*.part",
     "*.stsign.tmp",
@@ -33,6 +35,7 @@ pub struct DiscoveredFile {
     pub abs_path: PathBuf,
     pub size: u64,
     pub mtime_unix: Option<i64>,
+    pub mtime_unix_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,7 +84,6 @@ impl PathMatcher {
                 let glob = Glob::new(pat)
                     .map_err(|e| AppError::cli(format!("默认 exclude 模式无效 '{pat}': {e}")))?;
                 exc_builder.add(glob);
-                // Also match basename for patterns without path separators
                 if !pat.contains('/') {
                     let sub_pat = format!("**/{pat}");
                     if let Ok(sub_glob) = Glob::new(&sub_pat) {
@@ -136,9 +138,40 @@ impl PathMatcher {
     }
 }
 
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Strictly validates and returns a normalized POSIX relative path.
-/// Rejects empty strings, backslashes, NUL bytes, control chars, leading/trailing slashes,
-/// Windows drive prefixes, `.`, `..`, and empty segments (`a//b`).
+/// Rejects empty strings, backslashes, NUL/control chars, leading/trailing slashes,
+/// Windows drive prefixes, `.`, `..`, empty segments, illegal Windows characters,
+/// trailing spaces/dots on segments, and Windows reserved device names.
 pub fn normalize_and_validate_rel_path(raw: &str) -> AppResult<String> {
     if raw.is_empty() {
         return Err(AppError::trust("路径为空"));
@@ -154,7 +187,6 @@ pub fn normalize_and_validate_rel_path(raw: &str) -> AppResult<String> {
     if raw.starts_with('/') || raw.ends_with('/') {
         return Err(AppError::trust(format!("路径不得以 '/' 开头或结尾: {raw}")));
     }
-    // Reject Windows drive letter prefixes like "C:" or "c:/..."
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return Err(AppError::trust(format!("路径不得包含盘符前缀: {raw}")));
@@ -165,9 +197,23 @@ pub fn normalize_and_validate_rel_path(raw: &str) -> AppResult<String> {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(AppError::trust(format!("检测到不安全或非规范相对路径: {raw}")));
         }
-        // Also reject Windows reserved alternate stream style colon in segments? Keep simple: reject ':' on any segment.
-        if seg.contains(':') {
-            return Err(AppError::trust(format!("路径片段包含非法字符 ':': {raw}")));
+        if seg
+            .chars()
+            .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        {
+            return Err(AppError::trust(format!(
+                "路径片段包含跨平台非法字符: {raw}"
+            )));
+        }
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return Err(AppError::trust(format!(
+                "路径片段不得以空格或点号结尾（Windows 不兼容）: {raw}"
+            )));
+        }
+        if is_windows_reserved_name(seg) {
+            return Err(AppError::trust(format!(
+                "路径片段使用了 Windows 保留设备名: {raw}"
+            )));
         }
         parts.push(seg);
     }
@@ -238,6 +284,82 @@ pub fn join_posix(dir: &str, name: &str) -> AppResult<String> {
     }
 }
 
+/// Resolves a path to an absolute normalized form by canonicalizing its deepest existing ancestor
+/// and lexically appending the remaining suffix (works even if the target does not exist yet).
+pub fn resolve_abs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+
+    // Lexical collapse of `.` and `..`
+    let mut collapsed = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                collapsed.pop();
+            }
+            other => collapsed.push(other.as_os_str()),
+        }
+    }
+
+    let mut suffix = Vec::new();
+    let mut probe = collapsed.as_path();
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => break,
+        }
+    }
+
+    let mut base = fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    for seg in suffix.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+/// Returns true if two paths are identical or one is nested inside the other.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ra = resolve_abs_path(a);
+    let rb = resolve_abs_path(b);
+    #[cfg(windows)]
+    {
+        let sa = ra.to_string_lossy().to_lowercase();
+        let sb = rb.to_string_lossy().to_lowercase();
+        let pa = Path::new(&sa);
+        let pb = Path::new(&sb);
+        pa == pb || pa.starts_with(pb) || pb.starts_with(pa)
+    }
+    #[cfg(not(windows))]
+    {
+        ra == rb || ra.starts_with(&rb) || rb.starts_with(&ra)
+    }
+}
+
+/// Returns true if two file paths refer to the exact same path after resolution.
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    let ra = resolve_abs_path(a);
+    let rb = resolve_abs_path(b);
+    #[cfg(windows)]
+    {
+        ra.to_string_lossy().to_lowercase() == rb.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        ra == rb
+    }
+}
+
 /// Rejects exact duplicate paths and ASCII/Unicode lowercase case collisions (for Windows/FAT safety).
 pub fn check_path_collisions<'a>(paths: impl IntoIterator<Item = &'a str>) -> AppResult<()> {
     let mut exact = HashSet::new();
@@ -271,7 +393,7 @@ pub fn collect_files(
 
     let canon_excludes: BTreeSet<PathBuf> = extra_exclude_abs
         .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .map(|p| resolve_abs_path(p))
         .collect();
 
     let mut files = Vec::new();
@@ -282,9 +404,8 @@ pub fn collect_files(
         .sort_by_file_name();
 
     for entry_res in walker {
-        let entry = entry_res.map_err(|e| {
-            AppError::io_msg(format!("遍历目录 {} 失败: {e}", root.display()))
-        })?;
+        let entry = entry_res
+            .map_err(|e| AppError::io_msg(format!("遍历目录 {} 失败: {e}", root.display())))?;
         if entry.depth() == 0 {
             continue;
         }
@@ -305,7 +426,6 @@ pub fn collect_files(
             continue;
         }
 
-        // Extra safety when following symlinks: only collect regular files
         if follow_symlinks {
             let meta = fs::metadata(path).map_err(|e| {
                 AppError::io_msg(format!("读取符号链接目标元数据失败 {}: {e}", path.display()))
@@ -322,29 +442,24 @@ pub fn collect_files(
             continue;
         }
 
-        let canon_entry = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if canon_excludes.contains(&canon_entry) {
-            continue;
-        }
-        // Also ignore the exact root-relative match if canonicalization differed on symlinks
-        if extra_exclude_abs.contains(path) {
+        let resolved_entry = resolve_abs_path(path);
+        if canon_excludes.contains(&resolved_entry) || extra_exclude_abs.contains(path) {
             continue;
         }
 
         let meta = entry.metadata().map_err(|e| {
             AppError::io_msg(format!("读取文件元数据失败 {}: {e}", path.display()))
         })?;
-        let mtime_unix = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_secs()).ok());
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        let mtime_unix = modified.and_then(|d| i64::try_from(d.as_secs()).ok());
+        let mtime_unix_ns = modified.and_then(|d| u64::try_from(d.as_nanos()).ok());
 
         files.push(DiscoveredFile {
             rel_path: rel_posix,
             abs_path: path.to_path_buf(),
             size: meta.len(),
             mtime_unix,
+            mtime_unix_ns,
         });
     }
 
@@ -357,14 +472,11 @@ pub fn collect_files(
     })
 }
 
-/// Converts a PathBuf to a best-effort normalized absolute/canonical comparison key set.
 pub fn sidecar_exclude_set(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     let mut set = BTreeSet::new();
     for p in paths {
         set.insert(p.clone());
-        if let Ok(canon) = fs::canonicalize(p) {
-            set.insert(canon);
-        }
+        set.insert(resolve_abs_path(p));
     }
     set
 }
@@ -372,6 +484,7 @@ pub fn sidecar_exclude_set(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn valid_and_invalid_rel_paths() {
@@ -396,6 +509,12 @@ mod tests {
             "c:foo",
             "a\0b",
             "foo:bar",
+            "CON",
+            "sub/nul.txt",
+            "sub/COM1.safetensors",
+            "bad<name>.json",
+            "trailing_dot.",
+            "trailing_space ",
         ] {
             assert!(
                 normalize_and_validate_rel_path(bad).is_err(),
@@ -424,8 +543,10 @@ mod tests {
         let m = PathMatcher::new(true, &[], &[]).unwrap();
         assert!(m.is_included("model-00001.safetensors"));
         assert!(!m.is_included("model-00001.safetensors.stsign.tmp"));
-        assert!(!m.is_included(".model-00001.safetensors.stsign.tmp"));
+        assert!(!m.is_included(".model-00001.1234.1.stsign.tmp"));
         assert!(!m.is_included(".cache/huggingface/foo"));
+        assert!(!m.is_included("nested/.cache/huggingface/foo"));
+        assert!(!m.is_included("nested/.git/config"));
         assert!(!m.is_included("stsign-manifest.json"));
         assert!(!m.is_included("verify-report-2026.json"));
         assert!(!m.is_included("sub/Thumbs.db"));
@@ -433,5 +554,18 @@ mod tests {
         let inc = PathMatcher::new(true, &["*.safetensors".into()], &[]).unwrap();
         assert!(inc.is_included("a.safetensors"));
         assert!(!inc.is_included("config.json"));
+    }
+
+    #[test]
+    fn detects_overlapping_directories() {
+        let tmp = tempdir().unwrap();
+        let a = tmp.path().join("model");
+        let b = a.join("patch_inside");
+        let c = tmp.path().join("model_other");
+        fs::create_dir_all(&a).unwrap();
+        assert!(paths_overlap(&a, &a));
+        assert!(paths_overlap(&a, &b));
+        assert!(paths_overlap(&b, &a));
+        assert!(!paths_overlap(&a, &c));
     }
 }

@@ -14,10 +14,9 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::cli::{Cli, Command};
-use crate::error::EXIT_OK;
+use crate::error::{EXIT_CLI, EXIT_OK};
 
-fn run() -> error::AppResult<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> error::AppResult<()> {
     let quiet = cli.quiet;
     match cli.command {
         Command::Keygen(args) => commands::keygen::run(args, quiet),
@@ -30,7 +29,20 @@ fn run() -> error::AppResult<()> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            let code = if err.exit_code() == 0 {
+                EXIT_OK
+            } else {
+                EXIT_CLI
+            };
+            return ExitCode::from(code as u8);
+        }
+    };
+
+    match run(cli) {
         Ok(()) => ExitCode::from(EXIT_OK as u8),
         Err(err) => {
             eprintln!("错误: {err}");

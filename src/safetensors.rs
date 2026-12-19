@@ -39,6 +39,14 @@ pub struct IndexCheckSummary {
     pub valid: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Errors inherent to the index file itself (parse failure, invalid weight_map,
+    /// non-string entries, illegal shard paths).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_errors: Vec<String>,
+    /// Shards that exist and have valid safetensors headers yet miss tensor keys
+    /// declared in this index file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_tensor_shards: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -145,6 +153,16 @@ pub fn inspect_safetensors_file(
         ));
     }
 
+    let header_len_usize = match usize::try_from(header_len) {
+        Ok(v) => v,
+        Err(_) => {
+            errors.push(format!(
+                "header 长度 {header_len} 超过当前平台可分配内存上限"
+            ));
+            0
+        }
+    };
+
     if !errors.is_empty() {
         return SafetensorsInspection {
             info: SafetensorsInfo {
@@ -161,7 +179,7 @@ pub fn inspect_safetensors_file(
     }
 
     let data_bytes = file_size - 8 - header_len;
-    let mut header_bytes = vec![0u8; header_len as usize];
+    let mut header_bytes = vec![0u8; header_len_usize];
     if let Err(e) = file.read_exact(&mut header_bytes) {
         errors.push(format!("读取 header 内容失败: {e}"));
         return SafetensorsInspection {
@@ -243,9 +261,7 @@ pub fn inspect_safetensors_file(
                 Some(meta) => {
                     for (mk, mv) in meta {
                         if !mv.is_string() {
-                            warnings.push(format!(
-                                "__metadata__.{mk} 的值不是字符串类型"
-                            ));
+                            warnings.push(format!("__metadata__.{mk} 的值不是字符串类型"));
                         }
                     }
                 }
@@ -352,7 +368,6 @@ pub fn inspect_safetensors_file(
         intervals.push((start, end, name.clone()));
     }
 
-    // Verify contiguous non-overlapping coverage across [0, data_bytes]
     intervals.sort_by_key(|(s, e, _)| (*s, *e));
     let mut cursor: u64 = 0;
     for (start, end, name) in &intervals {
@@ -396,19 +411,25 @@ pub fn validate_index_file(
     all_files: &BTreeSet<String>,
 ) -> IndexCheckSummary {
     let mut errors = Vec::new();
+    let mut index_errors = Vec::new();
     let mut warnings = Vec::new();
     let mut bad_shards_set = BTreeSet::new();
+    let mut missing_tensor_shards_set = BTreeSet::new();
     let mut referenced_shards_set = BTreeSet::new();
+    let mut uninspected_warned = HashSet::new();
 
     let full_path = match crate::paths::posix_to_fs_path(root, index_rel) {
         Ok(p) => p,
         Err(e) => {
+            let msg = format!("索引文件路径非法: {e}");
             return IndexCheckSummary {
                 path: index_rel.to_string(),
                 referenced_shards: 0,
                 referenced_tensors: 0,
                 valid: false,
-                errors: vec![format!("索引文件路径非法: {e}")],
+                errors: vec![msg.clone()],
+                index_errors: vec![msg],
+                missing_tensor_shards: Vec::new(),
                 warnings,
                 bad_shards: Vec::new(),
                 unreferenced_shards: Vec::new(),
@@ -419,12 +440,15 @@ pub fn validate_index_file(
     let raw = match fs::read(&full_path) {
         Ok(b) => b,
         Err(e) => {
+            let msg = format!("读取索引文件失败: {e}");
             return IndexCheckSummary {
                 path: index_rel.to_string(),
                 referenced_shards: 0,
                 referenced_tensors: 0,
                 valid: false,
-                errors: vec![format!("读取索引文件失败: {e}")],
+                errors: vec![msg.clone()],
+                index_errors: vec![msg],
+                missing_tensor_shards: Vec::new(),
                 warnings,
                 bad_shards: Vec::new(),
                 unreferenced_shards: Vec::new(),
@@ -435,12 +459,15 @@ pub fn validate_index_file(
     let parsed: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(e) => {
+            let msg = format!("索引文件 JSON 解析失败: {e}");
             return IndexCheckSummary {
                 path: index_rel.to_string(),
                 referenced_shards: 0,
                 referenced_tensors: 0,
                 valid: false,
-                errors: vec![format!("索引文件 JSON 解析失败: {e}")],
+                errors: vec![msg.clone()],
+                index_errors: vec![msg],
+                missing_tensor_shards: Vec::new(),
                 warnings,
                 bad_shards: Vec::new(),
                 unreferenced_shards: Vec::new(),
@@ -449,12 +476,15 @@ pub fn validate_index_file(
     };
 
     let Some(weight_map) = parsed.get("weight_map").and_then(Value::as_object) else {
+        let msg = "索引文件缺少有效的 weight_map 对象".to_string();
         return IndexCheckSummary {
             path: index_rel.to_string(),
             referenced_shards: 0,
             referenced_tensors: 0,
             valid: false,
-            errors: vec!["索引文件缺少有效的 weight_map 对象".to_string()],
+            errors: vec![msg.clone()],
+            index_errors: vec![msg],
+            missing_tensor_shards: Vec::new(),
             warnings,
             bad_shards: Vec::new(),
             unreferenced_shards: Vec::new(),
@@ -466,18 +496,18 @@ pub fn validate_index_file(
 
     for (tensor_name, shard_val) in weight_map {
         let Some(shard_name) = shard_val.as_str() else {
-            errors.push(format!(
-                "weight_map 中 tensor '{tensor_name}' 的分片名不是字符串"
-            ));
+            let msg = format!("weight_map 中 tensor '{tensor_name}' 的分片名不是字符串");
+            index_errors.push(msg.clone());
+            errors.push(msg);
             continue;
         };
 
         let shard_rel = match join_posix(base_dir, shard_name) {
             Ok(p) => p,
             Err(e) => {
-                errors.push(format!(
-                    "weight_map 引用了非法分片路径 '{shard_name}': {e}"
-                ));
+                let msg = format!("weight_map 引用了非法分片路径 '{shard_name}': {e}");
+                index_errors.push(msg.clone());
+                errors.push(msg);
                 continue;
             }
         };
@@ -496,12 +526,15 @@ pub fn validate_index_file(
                 } else if !insp.tensor_names.contains(tensor_name) {
                     *missing_tensor_count.entry(shard_rel.clone()).or_insert(0) += 1;
                     bad_shards_set.insert(shard_rel.clone());
+                    missing_tensor_shards_set.insert(shard_rel.clone());
                 }
             }
             None => {
-                warnings.push(format!(
-                    "未能获取分片 '{shard_rel}' 的 safetensors 结构信息，跳过 tensor 键校验"
-                ));
+                if uninspected_warned.insert(shard_rel.clone()) {
+                    warnings.push(format!(
+                        "未能获取分片 '{shard_rel}' 的 safetensors 结构信息，跳过 tensor 键校验"
+                    ));
+                }
             }
         }
     }
@@ -524,10 +557,11 @@ pub fn validate_index_file(
         ));
     }
 
-    // Find unreferenced .safetensors files in the same directory as index file
     let mut unreferenced_shards = Vec::new();
     for f in all_files {
-        if is_safetensors_file(f) && parent_posix_dir(f) == base_dir && !referenced_shards_set.contains(f)
+        if is_safetensors_file(f)
+            && parent_posix_dir(f) == base_dir
+            && !referenced_shards_set.contains(f)
         {
             unreferenced_shards.push(f.clone());
         }
@@ -539,7 +573,6 @@ pub fn validate_index_file(
         ));
     }
 
-    // Optional metadata.total_size sanity check (warning only)
     if let Some(meta_total) = parsed
         .get("metadata")
         .and_then(|m| m.get("total_size"))
@@ -567,6 +600,8 @@ pub fn validate_index_file(
         referenced_tensors: weight_map.len(),
         valid: errors.is_empty(),
         errors,
+        index_errors,
+        missing_tensor_shards: missing_tensor_shards_set.into_iter().collect(),
         warnings,
         bad_shards: bad_shards_set.into_iter().collect(),
         unreferenced_shards,
@@ -577,7 +612,7 @@ pub fn validate_index_file(
 mod tests {
     use super::*;
     use std::io::Write;
-    use tempfile::NamedTempFile;
+    use tempfile::{tempdir, NamedTempFile};
 
     fn write_temp_bytes(bytes: &[u8]) -> NamedTempFile {
         let mut f = NamedTempFile::new().unwrap();
@@ -600,7 +635,12 @@ mod tests {
         let header = r#"{"__metadata__":{"format":"pt"},"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#;
         let bytes = build_safetensors(header, &[0u8; 8]);
         let f = write_temp_bytes(&bytes);
-        let insp = inspect_safetensors_file(f.path(), bytes.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp = inspect_safetensors_file(
+            f.path(),
+            bytes.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(insp.info.valid, "errors: {:?}", insp.info.errors);
         assert_eq!(insp.info.tensor_count, 1);
         assert_eq!(insp.info.data_bytes, 8);
@@ -608,43 +648,69 @@ mod tests {
 
         let empty = build_safetensors("{}", &[]);
         let f2 = write_temp_bytes(&empty);
-        let insp2 = inspect_safetensors_file(f2.path(), empty.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp2 = inspect_safetensors_file(
+            f2.path(),
+            empty.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(insp2.info.valid);
         assert_eq!(insp2.info.tensor_count, 0);
     }
 
     #[test]
     fn detects_truncation_overlap_overflow_and_unknown_dtype() {
-        // Truncated payload
         let header = r#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
         let bytes = build_safetensors(header, &[0u8; 10]);
         let f = write_temp_bytes(&bytes);
-        let insp = inspect_safetensors_file(f.path(), bytes.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp = inspect_safetensors_file(
+            f.path(),
+            bytes.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(!insp.info.valid);
 
-        // Overlapping tensors
         let overlap = r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[4],"data_offsets":[2,6]}}"#;
         let bytes2 = build_safetensors(overlap, &[0u8; 6]);
         let f2 = write_temp_bytes(&bytes2);
-        let insp2 = inspect_safetensors_file(f2.path(), bytes2.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp2 = inspect_safetensors_file(
+            f2.path(),
+            bytes2.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(!insp2.info.valid);
 
-        // Shape overflow
         let overflow = r#"{"a":{"dtype":"F32","shape":[9223372036854775807,4],"data_offsets":[0,0]}}"#;
         let bytes3 = build_safetensors(overflow, &[]);
         let f3 = write_temp_bytes(&bytes3);
-        let insp3 = inspect_safetensors_file(f3.path(), bytes3.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp3 = inspect_safetensors_file(
+            f3.path(),
+            bytes3.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(!insp3.info.valid);
 
-        // Unknown dtype: warning in default mode, error in strict mode
         let exotic = r#"{"q":{"dtype":"F4_E2M1","shape":[4],"data_offsets":[0,2]}}"#;
         let bytes4 = build_safetensors(exotic, &[0u8; 2]);
         let f4 = write_temp_bytes(&bytes4);
-        let insp_warn = inspect_safetensors_file(f4.path(), bytes4.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp_warn = inspect_safetensors_file(
+            f4.path(),
+            bytes4.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(insp_warn.info.valid);
         assert!(!insp_warn.info.warnings.is_empty());
 
-        let insp_strict = inspect_safetensors_file(f4.path(), bytes4.len() as u64, DEFAULT_MAX_HEADER_SIZE, true);
+        let insp_strict = inspect_safetensors_file(
+            f4.path(),
+            bytes4.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            true,
+        );
         assert!(!insp_strict.info.valid);
     }
 
@@ -654,7 +720,41 @@ mod tests {
         bad.extend_from_slice(&u64::MAX.to_le_bytes());
         bad.extend_from_slice(b"{}");
         let f = write_temp_bytes(&bad);
-        let insp = inspect_safetensors_file(f.path(), bad.len() as u64, DEFAULT_MAX_HEADER_SIZE, false);
+        let insp = inspect_safetensors_file(
+            f.path(),
+            bad.len() as u64,
+            DEFAULT_MAX_HEADER_SIZE,
+            false,
+        );
         assert!(!insp.info.valid);
+    }
+
+    #[test]
+    fn index_uninspected_shard_warning_is_deduplicated() {
+        let dir = tempdir().unwrap();
+        let idx = serde_json::json!({
+            "weight_map": {
+                "t1": "model-00001.safetensors",
+                "t2": "model-00001.safetensors",
+                "t3": "model-00001.safetensors",
+                "t4": "model-00001.safetensors"
+            }
+        });
+        fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+        let mut files = BTreeSet::new();
+        files.insert("model-00001.safetensors".to_string());
+        files.insert("model.safetensors.index.json".to_string());
+        let summary = validate_index_file(
+            dir.path(),
+            "model.safetensors.index.json",
+            &HashMap::new(),
+            &files,
+        );
+        assert!(summary.valid);
+        assert_eq!(summary.warnings.len(), 1);
     }
 }

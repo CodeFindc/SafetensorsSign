@@ -7,6 +7,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 pub struct TransferProgress {
     bar: Arc<ProgressBar>,
     enabled: bool,
+    quiet: bool,
 }
 
 impl TransferProgress {
@@ -17,6 +18,7 @@ impl TransferProgress {
             return Self {
                 bar: Arc::new(ProgressBar::hidden()),
                 enabled: false,
+                quiet,
             };
         }
 
@@ -31,6 +33,7 @@ impl TransferProgress {
         Self {
             bar: Arc::new(bar),
             enabled: true,
+            quiet,
         }
     }
 
@@ -47,6 +50,9 @@ impl TransferProgress {
     }
 
     pub fn println(&self, msg: &str) {
+        if self.quiet {
+            return;
+        }
         if self.enabled {
             self.bar.println(msg);
         } else {

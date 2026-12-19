@@ -492,7 +492,12 @@ fn full_airgapped_sha256_workflow_and_security_guards() {
         fs::read(dst.join("model-00003-of-00004.safetensors")).unwrap(),
         diff_target
     );
-    assert!(!dst.join(".model-00003-of-00004.safetensors.stsign.tmp").exists());
+    let leftover_tmps: Vec<_> = fs::read_dir(&dst)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".stsign.tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "leftover temp files: {leftover_tmps:?}");
 }
 
 #[test]
@@ -597,4 +602,378 @@ fn blake3_list_glob_and_corrupt_source_guard() {
         "--allow-invalid",
     ]);
     assert_ok(&out, "sign with --allow-invalid");
+}
+
+#[test]
+fn verify_quick_catches_index_json_corruptions() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let manifest = tmp.path().join("manifest.json");
+    create_synthetic_model(&src, 5);
+    assert_ok(
+        &run_stsign(&["sign", "--dir", &s(&src), "--out", &s(&manifest)]),
+        "sign",
+    );
+
+    // Case A: renamed tensor key in weight_map (shard remains QuickOk!)
+    copy_dir_all(&src, &dst);
+    let idx_path = dst.join("model.safetensors.index.json");
+    let orig_idx = fs::read_to_string(&idx_path).unwrap();
+    fs::write(
+        &idx_path,
+        orig_idx.replace("model.layers.1.weight", "model.layers.1.weighX"),
+    )
+    .unwrap();
+    let report_a = tmp.path().join("report_a.json");
+    let out = run_stsign(&[
+        "verify",
+        "--dir",
+        &s(&dst),
+        "--manifest",
+        &s(&manifest),
+        "--quick",
+        "--report",
+        &s(&report_a),
+    ]);
+    assert_eq!(out.status.code(), Some(2), "renamed tensor key must fail quick verify");
+    assert_eq!(read_json(&report_a)["summary"]["index_mismatch"], 1);
+
+    // Case B: illegal traversal path mixed with valid entries
+    let mut parsed: Value = serde_json::from_str(&orig_idx).unwrap();
+    parsed["weight_map"]["evil.tensor"] = Value::String("../evil.safetensors".into());
+    fs::write(&idx_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+    let report_b = tmp.path().join("report_b.json");
+    let out = run_stsign(&[
+        "verify",
+        "--dir",
+        &s(&dst),
+        "--manifest",
+        &s(&manifest),
+        "--quick",
+        "--report",
+        &s(&report_b),
+    ]);
+    assert_eq!(out.status.code(), Some(2), "illegal shard path in index must fail quick verify");
+    assert_eq!(read_json(&report_b)["summary"]["index_mismatch"], 1);
+
+    // Case C: non-string shard value mixed with valid entries
+    let mut parsed2: Value = serde_json::from_str(&orig_idx).unwrap();
+    parsed2["weight_map"]["bad.type"] = serde_json::json!(12345);
+    fs::write(&idx_path, serde_json::to_vec_pretty(&parsed2).unwrap()).unwrap();
+    let report_c = tmp.path().join("report_c.json");
+    let out = run_stsign(&[
+        "verify",
+        "--dir",
+        &s(&dst),
+        "--manifest",
+        &s(&manifest),
+        "--quick",
+        "--report",
+        &s(&report_c),
+    ]);
+    assert_eq!(out.status.code(), Some(2), "non-string shard entry in index must fail quick verify");
+    assert_eq!(read_json(&report_c)["summary"]["index_mismatch"], 1);
+}
+
+#[test]
+fn import_rejects_forged_patch_manifest_even_with_matching_base_id() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let patch = tmp.path().join("forged_patch");
+    let manifest = tmp.path().join("manifest.json");
+    fs::create_dir_all(&patch).unwrap();
+    create_synthetic_model(&src, 11);
+    copy_dir_all(&src, &dst);
+
+    assert_ok(
+        &run_stsign(&["sign", "--dir", &s(&src), "--out", &s(&manifest)]),
+        "sign",
+    );
+    let m = read_json(&manifest);
+    let m_id = m["manifest_id"].as_str().unwrap();
+
+    // First extract a real patch via --include to reuse a valid patch structure/patch_id helper
+    let evil_dir = tmp.path().join("evil_src");
+    fs::create_dir_all(&evil_dir).unwrap();
+    fs::write(evil_dir.join("evil.bin"), b"unauthorized-payload").unwrap();
+    assert_ok(
+        &run_stsign(&[
+            "extract",
+            "--source",
+            &s(&evil_dir),
+            "--include",
+            "*.bin",
+            "--out",
+            &s(&patch),
+        ]),
+        "extract evil",
+    );
+
+    // Forge base_manifest_id to match master manifest (and leave patch_id stale or recompute via sha256)
+    let pm_path = patch.join("patch-manifest.json");
+    let mut pm = read_json(&pm_path);
+    pm["base_manifest_id"] = Value::String(m_id.to_string());
+    // Compute exact matching patch_id using extract? Better: write an in-test length-prefixed SHA-256!
+    // We can compute it using the same canonical layout via a tiny local helper.
+    let evil_hash = pm["files"][0]["hash"].as_str().unwrap().to_string();
+    let evil_size = pm["files"][0]["size"].as_u64().unwrap();
+    let forged_patch_id = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let upd = |hasher: &mut Sha256, b: &[u8]| {
+            hasher.update((b.len() as u64).to_le_bytes());
+            hasher.update(b);
+        };
+        upd(&mut h, b"stsign-patch-id-v1");
+        upd(&mut h, m_id.as_bytes());
+        upd(&mut h, b"sha256");
+        h.update(1u64.to_le_bytes());
+        upd(&mut h, b"evil.bin");
+        h.update(evil_size.to_le_bytes());
+        upd(&mut h, evil_hash.as_bytes());
+        hex::encode(h.finalize())
+    };
+    pm["patch_id"] = Value::String(forged_patch_id);
+    let raw = serde_json::to_vec_pretty(&pm).unwrap();
+    fs::write(&pm_path, &raw).unwrap();
+    let pm_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&raw))
+    };
+    fs::write(
+        patch.join("patch-manifest.json.sha256"),
+        format!("{pm_sha}  patch-manifest.json\n"),
+    )
+    .unwrap();
+
+    // Must be rejected with EXIT_TRUST (3) and evil.bin must NOT be written
+    let out = run_stsign(&[
+        "import",
+        "--patch",
+        &s(&patch),
+        "--target",
+        &s(&dst),
+        "--manifest",
+        &s(&manifest),
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(!dst.join("evil.bin").exists());
+}
+
+#[test]
+fn cli_exit_codes_dry_run_overlaps_and_trust_guards() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let manifest = tmp.path().join("manifest.json");
+    create_synthetic_model(&src, 2);
+    assert_ok(
+        &run_stsign(&["sign", "--dir", &s(&src), "--out", &s(&manifest)]),
+        "sign",
+    );
+
+    // 1. Invalid CLI flag exits 1 (not 2)
+    let out = run_stsign(&["--not-a-real-flag"]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = run_stsign(&["verify", "--not-a-real-flag"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // 2. keygen identical private/public paths rejected (exit 1)
+    let same_key = tmp.path().join("same.key");
+    let out = run_stsign(&["keygen", "--private", &s(&same_key), "--public", &s(&same_key)]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // 3. extract overlapping --source and --out rejected (exit 1)
+    let out = run_stsign(&[
+        "extract",
+        "--source",
+        &s(&src),
+        "--include",
+        "*.json",
+        "--out",
+        &s(&src.join("nested_patch")),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // 4. extract --manifest rejects --list containing file not in manifest (exit 3)
+    let bad_list = tmp.path().join("bad_list.txt");
+    fs::write(&bad_list, "not-in-manifest.bin\n").unwrap();
+    let out = run_stsign(&[
+        "extract",
+        "--source",
+        &s(&src),
+        "--manifest",
+        &s(&manifest),
+        "--list",
+        &s(&bad_list),
+        "--out",
+        &s(&tmp.path().join("p_out")),
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+
+    // 5. import --dry-run must NOT create non-existent --target
+    let patch = tmp.path().join("patch");
+    assert_ok(
+        &run_stsign(&[
+            "extract",
+            "--source",
+            &s(&src),
+            "--manifest",
+            &s(&manifest),
+            "--include",
+            "config.json",
+            "--out",
+            &s(&patch),
+        ]),
+        "extract config",
+    );
+    let non_existent_target = tmp.path().join("should_not_exist");
+    let out = run_stsign(&[
+        "import",
+        "--patch",
+        &s(&patch),
+        "--target",
+        &s(&non_existent_target),
+        "--manifest",
+        &s(&manifest),
+        "--dry-run",
+    ]);
+    assert_ok(&out, "import dry-run");
+    assert!(!non_existent_target.exists());
+
+    // 6. import explicit missing --patch-manifest must fail (exit 1)
+    let out = run_stsign(&[
+        "import",
+        "--patch",
+        &s(&patch),
+        "--patch-manifest",
+        &s(&tmp.path().join("does-not-exist.json")),
+        "--target",
+        &s(&non_existent_target),
+        "--manifest",
+        &s(&manifest),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // 7. import --allow-unverified combined with --require-sig must fail (exit 3)
+    let bare_patch = tmp.path().join("bare_patch");
+    fs::create_dir_all(&bare_patch).unwrap();
+    fs::write(bare_patch.join("config.json"), b"{}").unwrap();
+    let out = run_stsign(&[
+        "import",
+        "--patch",
+        &s(&bare_patch),
+        "--target",
+        &s(&non_existent_target),
+        "--allow-unverified",
+        "--require-sig",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+
+    // 8. Tampered verify-report.json rejected via report_id check (exit 3)
+    let report = tmp.path().join("verify-report.json");
+    assert_ok(
+        &run_stsign(&[
+            "verify",
+            "--dir",
+            &s(&src),
+            "--manifest",
+            &s(&manifest),
+            "--report",
+            &s(&report),
+        ]),
+        "verify report",
+    );
+    let mut r = read_json(&report);
+    r["files"][0]["status"] = Value::String("missing".into());
+    fs::write(&report, serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+    let out = run_stsign(&[
+        "extract",
+        "--source",
+        &s(&src),
+        "--report",
+        &s(&report),
+        "--out",
+        &s(&tmp.path().join("p_tampered")),
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+
+    // 9. verify --skip-header deduplicates warnings per shard
+    let skip_report = tmp.path().join("skip-header-report.json");
+    let out = run_stsign(&[
+        "verify",
+        "--dir",
+        &s(&src),
+        "--manifest",
+        &s(&manifest),
+        "--skip-header",
+        "--report",
+        &s(&skip_report),
+    ]);
+    assert_ok(&out, "verify skip-header");
+    let sr = read_json(&skip_report);
+    let warnings = sr["index_summaries"][0]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 4); // exactly 1 warning per shard (4 shards)
+
+    // 10. import --patch D --target D rejected (exit 1)
+    let out = run_stsign(&[
+        "import",
+        "--patch",
+        &s(&patch),
+        "--target",
+        &s(&patch),
+        "--manifest",
+        &s(&manifest),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn import_replaces_unreadable_target_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let patch = tmp.path().join("patch");
+    let manifest = tmp.path().join("manifest.json");
+    create_synthetic_model(&src, 13);
+    copy_dir_all(&src, &dst);
+
+    assert_ok(
+        &run_stsign(&["sign", "--dir", &s(&src), "--out", &s(&manifest)]),
+        "sign",
+    );
+    assert_ok(
+        &run_stsign(&[
+            "extract",
+            "--source",
+            &s(&src),
+            "--manifest",
+            &s(&manifest),
+            "--include",
+            "model-00001-of-00004.safetensors",
+            "--out",
+            &s(&patch),
+        ]),
+        "extract shard 1",
+    );
+
+    // Make target file unreadable (same size) so pre-flight hash fails with EACCES
+    let bad_file = dst.join("model-00001-of-00004.safetensors");
+    fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let out = run_stsign(&[
+        "import",
+        "--patch",
+        &s(&patch),
+        "--target",
+        &s(&dst),
+        "--manifest",
+        &s(&manifest),
+        "--verify-after",
+    ]);
+    assert_ok(&out, "import replacing unreadable target");
 }

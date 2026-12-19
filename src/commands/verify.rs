@@ -6,7 +6,10 @@ use rayon::prelude::*;
 
 use crate::cli::VerifyArgs;
 use crate::error::{AppError, AppResult};
-use crate::fs_util::{atomic_write_bytes, atomic_write_json, human_bytes, now_rfc3339_utc};
+use crate::fs_util::{
+    atomic_write_bytes, atomic_write_json, checked_buffer_bytes, checked_max_header_bytes,
+    human_bytes, now_rfc3339_utc,
+};
 use crate::hashing::{constant_time_eq_hex, hash_file};
 use crate::manifest::{
     compute_report_id, load_manifest, FileStatus, Manifest, VerifyFileEntry, VerifyMode,
@@ -40,6 +43,9 @@ pub struct VerifyOptions {
 }
 
 pub fn run(args: VerifyArgs, quiet: bool) -> AppResult<()> {
+    let buf_size = checked_buffer_bytes(args.io.buffer_mb)?;
+    let max_header_bytes = checked_max_header_bytes(args.io.max_header_mb)?;
+
     let (manifest, raw_sha256) = load_manifest(
         &args.manifest,
         args.trust.verify_key.as_deref(),
@@ -54,9 +60,9 @@ pub fn run(args: VerifyArgs, quiet: bool) -> AppResult<()> {
         skip_index: args.skip_index,
         strict_extra: args.strict_extra,
         strict_dtypes: args.io.strict_dtypes,
-        max_header_bytes: args.io.max_header_mb.saturating_mul(1024 * 1024),
+        max_header_bytes,
         jobs: args.io.jobs.unwrap_or_else(default_jobs).max(1),
-        buf_size: args.io.buffer_mb.max(1) * 1024 * 1024,
+        buf_size,
         follow_symlinks: args.filter.follow_symlinks,
         no_default_excludes: args.filter.no_default_excludes,
         include: args.filter.include,
@@ -117,7 +123,9 @@ pub fn run_with_manifest(
     let total_bytes: u64 = if opts.quick {
         0
     } else {
-        selected.iter().map(|f| f.size).sum()
+        selected
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size))
     };
     let progress = TransferProgress::new(
         total_bytes,
@@ -163,7 +171,6 @@ pub fn run_with_manifest(
         entries.push(entry);
     }
 
-    // Index cross-check (skip when user filtered a subset of files)
     let mut index_summaries = Vec::new();
     if !opts.skip_index && !is_subset {
         let entry_idx: HashMap<String, usize> = entries
@@ -171,37 +178,42 @@ pub fn run_with_manifest(
             .enumerate()
             .map(|(idx, e)| (e.path.clone(), idx))
             .collect();
+        let status_map: HashMap<String, FileStatus> = entries
+            .iter()
+            .map(|e| (e.path.clone(), e.status))
+            .collect();
 
         for mf in &manifest.files {
-            if !is_index_file(&mf.path) {
+            if !is_index_file(&mf.path) || !present_files.contains(&mf.path) {
                 continue;
             }
-            if !present_files.contains(&mf.path) {
-                continue;
-            }
-            let summary = validate_index_file(
-                target_dir,
-                &mf.path,
-                &shard_inspections,
-                &present_files,
-            );
+            let summary =
+                validate_index_file(target_dir, &mf.path, &shard_inspections, &present_files);
             if !summary.valid {
-                // Only mark the index file itself IndexMismatch if it wasn't already broken
-                // AND either references a shard outside the manifest or fails JSON/structure checks.
+                let has_index_own_error = !summary.index_errors.is_empty();
                 let references_unknown = summary
                     .bad_shards
                     .iter()
                     .any(|s| !manifest_path_set.contains(s));
-                let structurally_broken = summary.referenced_shards == 0 && !summary.errors.is_empty();
+                let has_missing_tensor_on_ok_shard = summary.missing_tensor_shards.iter().any(|s| {
+                    matches!(
+                        status_map.get(s),
+                        Some(FileStatus::Ok | FileStatus::QuickOk)
+                    )
+                });
                 if let Some(&idx) = entry_idx.get(&mf.path) {
                     if matches!(entries[idx].status, FileStatus::Ok | FileStatus::QuickOk) {
-                        if references_unknown || structurally_broken {
+                        if has_index_own_error
+                            || references_unknown
+                            || has_missing_tensor_on_ok_shard
+                        {
                             entries[idx].status = FileStatus::IndexMismatch;
                             entries[idx].reasons.extend(summary.errors.clone());
                         } else {
-                            entries[idx]
-                                .warnings
-                                .push(format!("索引关联的 {} 个分片存在缺失或损坏", summary.bad_shards.len()));
+                            entries[idx].warnings.push(format!(
+                                "索引关联的 {} 个分片存在缺失或损坏",
+                                summary.bad_shards.len()
+                            ));
                         }
                     }
                 }
@@ -210,7 +222,6 @@ pub fn run_with_manifest(
         }
     }
 
-    // Detect extra files present on target but absent from manifest
     let exclude_set = sidecar_exclude_set(sidecars);
     let scan = collect_files(target_dir, &matcher, opts.follow_symlinks, &exclude_set)?;
     for f in scan.files {
@@ -381,7 +392,13 @@ fn verify_single_file(
         }
     };
 
-    let meta = match fs::metadata(&full_path) {
+    let meta_res = if opts.follow_symlinks {
+        fs::metadata(&full_path)
+    } else {
+        fs::symlink_metadata(&full_path)
+    };
+
+    let meta = match meta_res {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !opts.quick {
@@ -420,6 +437,25 @@ fn verify_single_file(
             );
         }
     };
+
+    if !opts.follow_symlinks && meta.file_type().is_symlink() {
+        if !opts.quick {
+            progress.inc(mf.size);
+        }
+        return (
+            VerifyFileEntry {
+                path: mf.path.clone(),
+                status: FileStatus::IoError,
+                expected_size: Some(mf.size),
+                actual_size: None,
+                expected_hash: Some(mf.hash.clone()),
+                actual_hash: None,
+                reasons: vec!["目标路径为符号链接，已拒绝跟随（如需跟随请加 --follow-symlinks）".to_string()],
+                warnings: Vec::new(),
+            },
+            None,
+        );
+    }
 
     if !meta.is_file() {
         if !opts.quick {
@@ -489,7 +525,6 @@ fn verify_single_file(
         );
     }
 
-    // Same size: inspect safetensors header first
     if is_st && !opts.skip_header {
         let insp = inspect_safetensors_file(
             &full_path,

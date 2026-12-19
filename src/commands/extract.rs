@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
 
 use crate::cli::ExtractArgs;
 use crate::error::{AppError, AppResult};
 use crate::fs_util::{
-    atomic_write_json, available_space_bytes, human_bytes, now_rfc3339_utc, temp_path_for,
+    atomic_write_json, available_space_bytes, checked_buffer_bytes, checked_max_header_bytes,
+    create_new_temp_file, human_bytes, now_rfc3339_utc, sync_parent_dir,
 };
 use crate::hashing::{constant_time_eq_hex, copy_and_hash, hash_file, HashAlgo};
 use crate::manifest::{
@@ -13,9 +16,10 @@ use crate::manifest::{
     PatchManifest, SCHEMA_VERSION,
 };
 use crate::paths::{
-    collect_files, normalize_user_list_path, posix_to_fs_path, sidecar_exclude_set, PathMatcher,
+    check_path_collisions, collect_files, normalize_user_list_path, paths_overlap,
+    posix_to_fs_path, sidecar_exclude_set, PathMatcher,
 };
-use crate::progress::TransferProgress;
+use crate::progress::{default_jobs, TransferProgress};
 use crate::safetensors::{inspect_safetensors_file, is_safetensors_file};
 use crate::signing::{sign_file_bytes, write_self_checksum};
 
@@ -28,10 +32,20 @@ struct ExtractCandidate {
 }
 
 pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
+    let buf_size = checked_buffer_bytes(args.io.buffer_mb)?;
+    let max_header = checked_max_header_bytes(args.io.max_header_mb)?;
+
     if !args.source.exists() || !args.source.is_dir() {
         return Err(AppError::cli(format!(
             "源目录不存在或不是目录: {}",
             args.source.display()
+        )));
+    }
+    if paths_overlap(&args.source, &args.out) {
+        return Err(AppError::cli(format!(
+            "输出目录不能与源目录相同或相互嵌套: source={}, out={}",
+            args.source.display(),
+            args.out.display()
         )));
     }
     if args.report.is_none() && args.list.is_none() && args.filter.include.is_empty() {
@@ -51,9 +65,12 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
             Some(m)
         }
         None => {
-            if args.trust.require_sig || args.trust.verify_key.is_some() {
+            if args.trust.require_sig
+                || args.trust.verify_key.is_some()
+                || args.trust.require_self_checksum
+            {
                 return Err(AppError::trust(
-                    "传入了 --verify-key 或 --require-sig，但未提供 --manifest",
+                    "传入了 --verify-key / --require-sig / --require-self-checksum，但未提供 --manifest",
                 ));
             }
             None
@@ -109,7 +126,13 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
             if has_glob_narrow && !matcher.is_included(&entry.path) {
                 continue;
             }
-            let (exp_size, exp_hash) = if let Some(mf) = manifest_map.get(entry.path.as_str()) {
+            let (exp_size, exp_hash) = if manifest.is_some() {
+                let Some(mf) = manifest_map.get(entry.path.as_str()) else {
+                    return Err(AppError::trust(format!(
+                        "报告中的路径 '{}' 不在主清单中，拒绝提取",
+                        entry.path
+                    )));
+                };
                 (Some(mf.size), Some(mf.hash.clone()))
             } else {
                 (entry.expected_size, entry.expected_hash.clone())
@@ -145,7 +168,12 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
             if has_glob_narrow && !matcher.is_included(&rel) {
                 continue;
             }
-            let (exp_size, exp_hash) = if let Some(mf) = manifest_map.get(rel.as_str()) {
+            let (exp_size, exp_hash) = if manifest.is_some() {
+                let Some(mf) = manifest_map.get(rel.as_str()) else {
+                    return Err(AppError::trust(format!(
+                        "文件列表中的路径 '{rel}' 不在主清单中，拒绝提取"
+                    )));
+                };
                 (Some(mf.size), Some(mf.hash.clone()))
             } else {
                 (None, None)
@@ -162,7 +190,6 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
     }
 
     if report.is_none() && args.list.is_none() {
-        // Standalone glob mode against --manifest (if given) or --source directory
         if let Some(m) = &manifest {
             for mf in &m.files {
                 if matcher.is_included(&mf.path) {
@@ -179,8 +206,12 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
             }
         } else {
             let exclude_set = sidecar_exclude_set(&[]);
-            let scan =
-                collect_files(&args.source, &matcher, args.filter.follow_symlinks, &exclude_set)?;
+            let scan = collect_files(
+                &args.source,
+                &matcher,
+                args.filter.follow_symlinks,
+                &exclude_set,
+            )?;
             for f in scan.files {
                 candidates.insert(
                     f.rel_path.clone(),
@@ -195,6 +226,8 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
         }
     }
 
+    check_path_collisions(candidates.keys().map(String::as_str))?;
+
     if candidates.is_empty() {
         if !quiet {
             println!("没有匹配到需要提取的文件。");
@@ -202,12 +235,22 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
         return Ok(());
     }
 
-    // Pre-flight: verify every requested file exists in source & gather actual sizes
     let mut missing_in_source = Vec::new();
-    let mut plan: Vec<(ExtractCandidate, std::path::PathBuf, u64)> = Vec::new();
+    let mut plan: Vec<(ExtractCandidate, PathBuf, u64)> = Vec::new();
     for cand in candidates.into_values() {
         let src_path = posix_to_fs_path(&args.source, &cand.rel_path)?;
-        match fs::metadata(&src_path) {
+        let meta_res = if args.filter.follow_symlinks {
+            fs::metadata(&src_path)
+        } else {
+            fs::symlink_metadata(&src_path)
+        };
+        match meta_res {
+            Ok(meta) if !args.filter.follow_symlinks && meta.file_type().is_symlink() => {
+                return Err(AppError::trust(format!(
+                    "源路径为符号链接，已拒绝跟随: {}（如需跟随请加 --follow-symlinks）",
+                    cand.rel_path
+                )));
+            }
             Ok(meta) if meta.is_file() => {
                 if let Some(exp) = cand.expected_size {
                     if meta.len() != exp {
@@ -231,61 +274,105 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
         )));
     }
 
-    let buf_size = args.io.buffer_mb.max(1) * 1024 * 1024;
-    let max_header = args.io.max_header_mb.saturating_mul(1024 * 1024);
+    let jobs = args.io.jobs.unwrap_or_else(default_jobs).max(1);
 
-    // Check which files can be skipped during resume (only when expected size+hash are known)
-    let mut to_copy: Vec<(ExtractCandidate, std::path::PathBuf, u64)> = Vec::new();
-    let mut already_valid: Vec<PatchFileEntry> = Vec::new();
-    let mut bytes_to_copy: u64 = 0;
-
-    for (cand, src_path, src_size) in plan {
+    // Parallel pre-check with progress for already-present files in --out (resume support)
+    let mut precheck_bytes: u64 = 0;
+    let mut precheck_candidates: Vec<bool> = Vec::with_capacity(plan.len());
+    for (cand, _, src_size) in &plan {
         let dst_path = posix_to_fs_path(&args.out, &cand.rel_path)?;
-        let can_skip = if !args.overwrite && dst_path.is_file() {
-            if let (Some(exp_size), Some(exp_hash)) = (cand.expected_size, cand.expected_hash.as_deref()) {
-                if let Ok(dm) = fs::metadata(&dst_path) {
-                    if dm.len() == exp_size {
-                        if let Ok((_, h)) = hash_file(&dst_path, algo, buf_size, |_| {}) {
-                            constant_time_eq_hex(&h, exp_hash)
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+        let eligible = if !args.overwrite && dst_path.exists() {
+            if let Ok(dm) = fs::symlink_metadata(&dst_path) {
+                dm.is_file()
+                    && !dm.file_type().is_symlink()
+                    && cand.expected_size == Some(dm.len())
+                    && cand.expected_hash.is_some()
             } else {
                 false
             }
         } else {
             false
         };
+        if eligible {
+            precheck_bytes = precheck_bytes.saturating_add(*src_size);
+        }
+        precheck_candidates.push(eligible);
+    }
 
-        if can_skip {
-            let hash = cand.expected_hash.clone().unwrap_or_default();
+    let precheck_count = precheck_candidates.iter().filter(|&&b| b).count();
+    let precheck_progress = if precheck_count > 0 {
+        Some(TransferProgress::new(
+            precheck_bytes,
+            precheck_count,
+            "Precheck",
+            quiet,
+        ))
+    } else {
+        None
+    };
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .map_err(|e| AppError::io_msg(format!("初始化线程池失败: {e}")))?;
+
+    let skip_flags: Vec<Option<bool>> = pool.install(|| {
+        plan.par_iter()
+            .zip(precheck_candidates.par_iter())
+            .map(|((cand, _, src_size), &eligible)| {
+                if !eligible {
+                    return None;
+                }
+                let dst_path = posix_to_fs_path(&args.out, &cand.rel_path).ok()?;
+                let exp_hash = cand.expected_hash.as_deref()?;
+                let (_, h) = hash_file(&dst_path, algo, buf_size, |n| {
+                    if let Some(p) = &precheck_progress {
+                        p.inc(n);
+                    }
+                })
+                .ok()?;
+                if !constant_time_eq_hex(&h, exp_hash) {
+                    return Some(false);
+                }
+                if is_safetensors_file(&cand.rel_path) && !args.skip_header {
+                    let insp = inspect_safetensors_file(
+                        &dst_path,
+                        *src_size,
+                        max_header,
+                        args.io.strict_dtypes,
+                    );
+                    if !insp.info.valid {
+                        return Some(false);
+                    }
+                    Some(true)
+                } else {
+                    Some(true)
+                }
+            })
+            .collect()
+    });
+    if let Some(p) = &precheck_progress {
+        p.finish("done");
+    }
+
+    let mut to_copy: Vec<(ExtractCandidate, PathBuf, u64)> = Vec::new();
+    let mut already_valid: Vec<PatchFileEntry> = Vec::new();
+    let mut bytes_to_copy: u64 = 0;
+
+    for ((cand, src_path, src_size), skip_opt) in plan.into_iter().zip(skip_flags) {
+        if skip_opt == Some(true) {
             let st_valid = if is_safetensors_file(&cand.rel_path) && !args.skip_header {
-                Some(
-                    inspect_safetensors_file(&dst_path, src_size, max_header, args.io.strict_dtypes)
-                        .info
-                        .valid,
-                )
+                Some(true)
             } else {
                 None
             };
-            if st_valid == Some(false) {
-                bytes_to_copy = bytes_to_copy.saturating_add(src_size);
-                to_copy.push((cand, src_path, src_size));
-            } else {
-                already_valid.push(PatchFileEntry {
-                    path: cand.rel_path,
-                    size: src_size,
-                    hash,
-                    reason: cand.reason,
-                    safetensors_valid: st_valid,
-                });
-            }
+            already_valid.push(PatchFileEntry {
+                path: cand.rel_path,
+                size: src_size,
+                hash: cand.expected_hash.unwrap_or_default(),
+                reason: cand.reason,
+                safetensors_valid: st_valid,
+            });
         } else {
             bytes_to_copy = bytes_to_copy.saturating_add(src_size);
             to_copy.push((cand, src_path, src_size));
@@ -303,10 +390,7 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
             human_bytes(bytes_to_copy),
             already_valid.len()
         );
-        println!(
-            "  输出磁盘可用空间: {}",
-            human_bytes(free_space)
-        );
+        println!("  输出磁盘可用空间: {}", human_bytes(free_space));
         for (c, _, sz) in &to_copy {
             println!(
                 "    [copy] {} ({}, 原因: {})",
@@ -362,7 +446,10 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
     progress.finish("done");
     extracted.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let total_bytes: u64 = extracted.iter().map(|e| e.size).sum();
+    let total_bytes: u64 = extracted
+        .iter()
+        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+        .ok_or_else(|| AppError::io_msg("补丁总字节数溢出"))?;
     let base_manifest_id = manifest
         .as_ref()
         .map(|m| m.manifest_id.clone())
@@ -427,10 +514,9 @@ fn copy_and_verify_one(
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = temp_path_for(dst_path);
+    let (tmp_path, mut dst) = create_new_temp_file(dst_path, false)?;
     let copy_res = (|| -> AppResult<(u64, String, Option<bool>)> {
         let mut src = File::open(src_path)?;
-        let mut dst = File::create(&tmp_path)?;
         let (written, actual_hash) = copy_and_hash(&mut src, &mut dst, algo, buf_size, |n| {
             progress.inc(n)
         })?;
@@ -472,6 +558,7 @@ fn copy_and_verify_one(
         };
 
         fs::rename(&tmp_path, dst_path)?;
+        sync_parent_dir(dst_path);
         Ok((written, actual_hash, st_valid))
     })();
 

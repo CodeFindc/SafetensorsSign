@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
-use crate::hashing::{sha256_bytes, HashAlgo};
+use crate::hashing::{constant_time_eq_hex, is_valid_hex_digest, sha256_bytes, HashAlgo};
 use crate::paths::{check_path_collisions, normalize_and_validate_rel_path};
 use crate::safetensors::{IndexCheckSummary, SafetensorsInfo};
 use crate::signing::{verify_file_signature, verify_self_checksum};
@@ -39,6 +39,8 @@ pub struct ManifestFile {
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_unix_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safetensors: Option<SafetensorsInfo>,
 }
@@ -259,14 +261,38 @@ pub fn load_manifest(
         )));
     }
 
+    let mut total_bytes: u64 = 0;
     for f in &mut manifest.files {
         f.path = normalize_and_validate_rel_path(&f.path)?;
         f.hash = f.hash.to_ascii_lowercase();
+        if !is_valid_hex_digest(&f.hash, manifest.algorithm) {
+            return Err(AppError::trust(format!(
+                "清单中文件 '{}' 的 {} 哈希格式无效: '{}'",
+                f.path, manifest.algorithm, f.hash
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(f.size)
+            .ok_or_else(|| AppError::trust("清单文件总字节数溢出"))?;
     }
     check_path_collisions(manifest.files.iter().map(|f| f.path.as_str()))?;
 
+    if manifest.total_files != manifest.files.len() {
+        return Err(AppError::trust(format!(
+            "清单 total_files ({}) 与 files 数量 ({}) 不一致",
+            manifest.total_files,
+            manifest.files.len()
+        )));
+    }
+    if manifest.total_bytes != total_bytes {
+        return Err(AppError::trust(format!(
+            "清单 total_bytes ({}) 与文件大小总和 ({total_bytes}) 不一致",
+            manifest.total_bytes
+        )));
+    }
+
     let recomputed_id = compute_manifest_id(manifest.algorithm, &manifest.files);
-    if !crate::hashing::constant_time_eq_hex(&manifest.manifest_id, &recomputed_id) {
+    if !constant_time_eq_hex(&manifest.manifest_id, &recomputed_id) {
         return Err(AppError::trust(format!(
             "清单 manifest_id 与文件列表内容不一致（疑似被手工篡改）: 记录={}, 实际={recomputed_id}",
             manifest.manifest_id
@@ -294,12 +320,33 @@ pub fn load_verify_report(path: &Path) -> AppResult<VerifyReport> {
         entry.path = normalize_and_validate_rel_path(&entry.path)?;
         if let Some(h) = &mut entry.expected_hash {
             *h = h.to_ascii_lowercase();
+            if !is_valid_hex_digest(h, report.algorithm) {
+                return Err(AppError::trust(format!(
+                    "校验报告中 '{}' 的 expected_hash 格式无效",
+                    entry.path
+                )));
+            }
         }
         if let Some(h) = &mut entry.actual_hash {
             *h = h.to_ascii_lowercase();
+            if !is_valid_hex_digest(h, report.algorithm) {
+                return Err(AppError::trust(format!(
+                    "校验报告中 '{}' 的 actual_hash 格式无效",
+                    entry.path
+                )));
+            }
         }
     }
     check_path_collisions(report.files.iter().map(|f| f.path.as_str()))?;
+
+    let recomputed_report_id =
+        compute_report_id(&report.manifest_id, report.verify_mode, &report.files);
+    if !constant_time_eq_hex(&report.report_id, &recomputed_report_id) {
+        return Err(AppError::trust(format!(
+            "校验报告 report_id 与内容不一致（疑似损坏或篡改）: 记录={}, 实际={recomputed_report_id}",
+            report.report_id
+        )));
+    }
 
     Ok(report)
 }
@@ -327,18 +374,42 @@ pub fn load_patch_manifest(
         )));
     }
 
+    let mut total_bytes: u64 = 0;
     for f in &mut patch.files {
         f.path = normalize_and_validate_rel_path(&f.path)?;
         f.hash = f.hash.to_ascii_lowercase();
+        if !is_valid_hex_digest(&f.hash, patch.algorithm) {
+            return Err(AppError::trust(format!(
+                "补丁清单中文件 '{}' 的 {} 哈希格式无效: '{}'",
+                f.path, patch.algorithm, f.hash
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(f.size)
+            .ok_or_else(|| AppError::trust("补丁清单文件总字节数溢出"))?;
     }
     check_path_collisions(patch.files.iter().map(|f| f.path.as_str()))?;
+
+    if patch.total_files != patch.files.len() {
+        return Err(AppError::trust(format!(
+            "补丁清单 total_files ({}) 与 files 数量 ({}) 不一致",
+            patch.total_files,
+            patch.files.len()
+        )));
+    }
+    if patch.total_bytes != total_bytes {
+        return Err(AppError::trust(format!(
+            "补丁清单 total_bytes ({}) 与文件大小总和 ({total_bytes}) 不一致",
+            patch.total_bytes
+        )));
+    }
 
     let recomputed_id = compute_patch_id(
         patch.base_manifest_id.as_deref(),
         patch.algorithm,
         &patch.files,
     );
-    if !crate::hashing::constant_time_eq_hex(&patch.patch_id, &recomputed_id) {
+    if !constant_time_eq_hex(&patch.patch_id, &recomputed_id) {
         return Err(AppError::trust(format!(
             "补丁 patch_id 与内容不一致（疑似篡改）: 记录={}, 实际={recomputed_id}",
             patch.patch_id
@@ -359,6 +430,7 @@ mod tests {
             size: 10,
             hash: "aa".into(),
             mtime_unix: None,
+            mtime_unix_ns: None,
             safetensors: None,
         };
         let b = ManifestFile {
@@ -366,6 +438,7 @@ mod tests {
             size: 20,
             hash: "bb".into(),
             mtime_unix: None,
+            mtime_unix_ns: None,
             safetensors: None,
         };
         let id1 = compute_manifest_id(HashAlgo::Sha256, &[a.clone(), b.clone()]);
