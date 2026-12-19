@@ -341,10 +341,7 @@ pub fn run(args: ExtractArgs, quiet: bool) -> AppResult<()> {
                         max_header,
                         args.io.strict_dtypes,
                     );
-                    if !insp.info.valid {
-                        return Some(false);
-                    }
-                    Some(true)
+                    Some(insp.info.valid)
                 } else {
                     Some(true)
                 }
