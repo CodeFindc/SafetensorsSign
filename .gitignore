@@ -1,0 +1,3 @@
+/target
+*.stsign.tmp
+.*.stsign.tmp
