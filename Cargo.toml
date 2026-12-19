@@ -1,6 +1,6 @@
 [package]
 name = "safetensors-sign"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Integrity verification, manifest signing, patch extraction, and atomic incremental import for large safetensors model weights"
 license = "MIT OR Apache-2.0"
