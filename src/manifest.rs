@@ -52,6 +52,7 @@ pub enum VerifyMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
 pub enum FileStatus {
     Ok,
     QuickOk,
