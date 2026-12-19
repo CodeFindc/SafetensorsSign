@@ -76,7 +76,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
           if [[ "${{ matrix.target }}" == *linux-musl ]]; then
             file "dist/${{ matrix.asset }}"
-            file "dist/${{ matrix.asset }}" | grep -q "statically linked"
+            file "dist/${{ matrix.asset }}" | grep -Eq "statically linked|static-pie linked"
           fi
           cd dist
           sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
