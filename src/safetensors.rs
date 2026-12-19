@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::hashing::sha256_bytes;
 use crate::paths::{join_posix, parent_posix_dir};
 
+#[cfg(test)]
 pub const DEFAULT_MAX_HEADER_SIZE: u64 = 256 * 1024 * 1024; // 256 MiB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

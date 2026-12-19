@@ -77,6 +77,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+#[cfg(test)]
 pub fn hash_bytes(algo: HashAlgo, data: &[u8]) -> String {
     let mut h = StreamHasher::new(algo);
     h.update(data);
