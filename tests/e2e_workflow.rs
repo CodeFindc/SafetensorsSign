@@ -639,10 +639,13 @@ fn verify_quick_catches_index_json_corruptions() {
     assert_eq!(out.status.code(), Some(2), "renamed tensor key must fail quick verify");
     assert_eq!(read_json(&report_a)["summary"]["index_mismatch"], 1);
 
-    // Case B: illegal traversal path mixed with valid entries
-    let mut parsed: Value = serde_json::from_str(&orig_idx).unwrap();
-    parsed["weight_map"]["evil.tensor"] = Value::String("../evil.safetensors".into());
-    fs::write(&idx_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+    // Case B: equal-size illegal traversal path mixed with valid entries
+    let old_shard_1 = "model-00001-of-00004.safetensors";
+    let evil_shard_1 = "../x01-of-00004.safetensors.xxxx";
+    assert_eq!(old_shard_1.len(), evil_shard_1.len());
+    let idx_b = orig_idx.replace(old_shard_1, evil_shard_1);
+    assert_eq!(idx_b.len(), orig_idx.len());
+    fs::write(&idx_path, idx_b).unwrap();
     let report_b = tmp.path().join("report_b.json");
     let out = run_stsign(&[
         "verify",
@@ -657,10 +660,13 @@ fn verify_quick_catches_index_json_corruptions() {
     assert_eq!(out.status.code(), Some(2), "illegal shard path in index must fail quick verify");
     assert_eq!(read_json(&report_b)["summary"]["index_mismatch"], 1);
 
-    // Case C: non-string shard value mixed with valid entries
-    let mut parsed2: Value = serde_json::from_str(&orig_idx).unwrap();
-    parsed2["weight_map"]["bad.type"] = serde_json::json!(12345);
-    fs::write(&idx_path, serde_json::to_vec_pretty(&parsed2).unwrap()).unwrap();
+    // Case C: equal-size non-string shard value mixed with valid entries
+    let old_quoted_2 = "\"model-00002-of-00004.safetensors\"";
+    let null_value_2 = "null                              ";
+    assert_eq!(old_quoted_2.len(), null_value_2.len());
+    let idx_c = orig_idx.replace(old_quoted_2, null_value_2);
+    assert_eq!(idx_c.len(), orig_idx.len());
+    fs::write(&idx_path, idx_c).unwrap();
     let report_c = tmp.path().join("report_c.json");
     let out = run_stsign(&[
         "verify",
